@@ -39,9 +39,17 @@ STOP_PCT = -0.015
 TAKE_PCT = 0.03
 TRAIL_ARM_PCT = 0.018         # trailing exit arms after this gain
 TRAIL_DROP_PCT = 0.012        # ...and fires on this give-back from the peak
-COOLDOWN_BARS = 3
+COOLDOWN_BARS = 3             # bars a sold symbol waits before re-entry
+PROBE_COOLDOWN_BARS = 1       # shorter wait after a fallback-probe sale
 MIN_HISTORY = 6               # bars of history before the first decision
 SLIPPAGE_BPS = 250
+MIN_NOTIONAL = 1_000_000      # quote units; dust orders are skipped
+# Breadth gate: weak tape = few symbols rising AND a clearly negative median.
+WEAK_BREADTH_MAX = 0.34
+WEAK_MEDIAN_R6_MAX = -0.004
+# Entry quality bars (see the entries block for how the two combine).
+MIN_ENTRY_SCORE = 0.45
+MIN_DIP_SCORE = 0.9           # higher bar when 6h momentum is not positive
 
 closes = {}        # symbol -> list of close prices (floats, ratio use only)
 entered_at = {}    # symbol -> seq when its buy was decided
@@ -101,6 +109,50 @@ def median(values):
     return (ordered[mid - 1] + ordered[mid]) / 2.0
 
 
+def is_on_cooldown(symbol, seq):
+    """True while `symbol` is still in its post-sale cooldown at bar `seq`.
+
+    `cool_until[symbol]` stores the first seq at which a re-buy is allowed,
+    so the boundary bar itself is tradable (seq == cool_until is allowed).
+    """
+    return seq < cool_until.get(symbol, 0)
+
+
+def is_weak_tape(r6_values):
+    """Breadth gate: fewer than a third rising and median 6h clearly down."""
+    if not r6_values:
+        return False
+    breadth = sum(1 for r in r6_values if r > 0) / len(r6_values)
+    return breadth < WEAK_BREADTH_MAX and median(r6_values) < WEAK_MEDIAN_R6_MAX
+
+
+def exit_reason(ratio, peak, age, score, weak_tape):
+    """First matching exit rule for a held position, or None to keep holding.
+
+    Order matters and is unchanged from the original inline chain: hard
+    stop / take-profit first, then the trailing give-back, then the slower
+    time, momentum-collapse and weak-tape exits.
+    """
+    if ratio <= STOP_PCT:
+        return "stop"
+    if ratio >= TAKE_PCT:
+        return "take"
+    if peak >= TRAIL_ARM_PCT and peak - ratio >= TRAIL_DROP_PCT:
+        return "trail"
+    if age >= 18 and ratio < 0.003:
+        return "time"
+    if age >= 4 and score < -0.9:
+        return "collapse"
+    if weak_tape and age >= 3 and ratio < 0.0 and score < 0.0:
+        return "weak-tape"
+    return None
+
+
+def buy_notional(state, symbol, weight, cash_cap):
+    """Order size for a buy: target weight of equity, capped by cash/room."""
+    return min(int(state.equity * weight), cash_cap, state.weight_room(symbol))
+
+
 def on_batch(state, batch):
     global orders_placed, probe_symbol, probe_since
     seq = state.seq
@@ -122,9 +174,7 @@ def on_batch(state, batch):
     ranked = sorted(ready, key=lambda s: (-scored[s][0], s))
 
     # Breadth gate: how much of the universe is rising over 6h?
-    r6_all = [scored[s][2] for s in ready]
-    breadth = sum(1 for r in r6_all if r > 0) / len(r6_all)
-    weak_tape = breadth < 0.34 and median(r6_all) < -0.004
+    weak_tape = is_weak_tape([scored[s][2] for s in ready])
 
     orders = []
     held = dict(state.positions)
@@ -139,19 +189,7 @@ def on_batch(state, batch):
         age = seq - entered_at.get(sym, seq)
         score = scored.get(sym, (0.0, 0.0, 0.0, 0.0))[0]
 
-        reason = None
-        if ratio <= STOP_PCT:
-            reason = "stop"
-        elif ratio >= TAKE_PCT:
-            reason = "take"
-        elif peak_ratio[sym] >= TRAIL_ARM_PCT and peak_ratio[sym] - ratio >= TRAIL_DROP_PCT:
-            reason = "trail"
-        elif age >= 18 and ratio < 0.003:
-            reason = "time"
-        elif age >= 4 and score < -0.9:
-            reason = "collapse"
-        elif weak_tape and age >= 3 and ratio < 0.0 and score < 0.0:
-            reason = "weak-tape"
+        reason = exit_reason(ratio, peak_ratio[sym], age, score, weak_tape)
 
         if reason:
             orders.append({
@@ -179,17 +217,16 @@ def on_batch(state, batch):
                 "max_slippage_bps": SLIPPAGE_BPS,
             })
             selling.add(probe_symbol)
-            cool_until[probe_symbol] = seq + 1
+            cool_until[probe_symbol] = seq + PROBE_COOLDOWN_BARS
             entered_at.pop(probe_symbol, None)
             peak_ratio.pop(probe_symbol, None)
             probe_symbol = None
             open_slots += 1
         elif probe_symbol is None and open_slots > 0:
             for sym in ranked:
-                if sym not in held and seq >= cool_until.get(sym, 0):
-                    notional = int(state.equity * PROBE_WEIGHT)
-                    notional = min(notional, state.cash, state.weight_room(sym))
-                    if notional >= 1_000_000:
+                if sym not in held and not is_on_cooldown(sym, seq):
+                    notional = buy_notional(state, sym, PROBE_WEIGHT, state.cash)
+                    if notional >= MIN_NOTIONAL:
                         orders.append({
                             "side": "buy", "symbol": sym,
                             "notional_quote_units": notional,
@@ -210,16 +247,15 @@ def on_batch(state, batch):
                 break
             if sym in held or sym == probe_symbol:
                 continue
-            if seq < cool_until.get(sym, 0):
+            if is_on_cooldown(sym, seq):
                 continue
             score, r3, r6, _r18 = scored[sym]
             # Only buy genuine strength, or a stabilising dip that scored
             # well enough to rank at the top despite a soft 6h.
-            if score < 0.45 or (r6 <= 0 and score < 0.9):
+            if score < MIN_ENTRY_SCORE or (r6 <= 0 and score < MIN_DIP_SCORE):
                 continue
-            notional = int(state.equity * TARGET_WEIGHT)
-            notional = min(notional, cash_left, state.weight_room(sym))
-            if notional < 1_000_000:
+            notional = buy_notional(state, sym, TARGET_WEIGHT, cash_left)
+            if notional < MIN_NOTIONAL:
                 continue
             orders.append({
                 "side": "buy", "symbol": sym,
